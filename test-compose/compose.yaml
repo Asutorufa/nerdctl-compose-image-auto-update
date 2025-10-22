@@ -1,0 +1,7 @@
+services:
+  nginx:
+    image: docker.io/library/nginx:stable-alpine-slim
+    container_name: nginx
+    restart: always
+    ports:
+      - "443:443"

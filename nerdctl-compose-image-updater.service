@@ -1,0 +1,12 @@
+[Unit]
+Description=nerdctl-compose-image-updater
+Requires=
+
+[Service]
+ExecStart=image-auto-update
+Environment="COMPOSE_PATHS=/test/a|b|c|d/e"
+Restart=always
+
+[Install]
+Also=
+WantedBy=default.target
