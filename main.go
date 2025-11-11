@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"strings"
@@ -49,25 +50,40 @@ func main() {
 
 	ticker := time.NewTicker(time.Hour * 6)
 
-	Run(context.Background(), ctr, cfg, ComposePaths...)
+	composectr := NewComposeCtr(ctr, *cfg)
+
+	Run(context.Background(), composectr, ComposePaths...)
 	for range ticker.C {
-		Run(context.Background(), ctr, cfg, ComposePaths...)
+		Run(context.Background(), composectr, ComposePaths...)
 	}
 }
 
-func Run(ctx context.Context, ctr *client.Client, cfg *config.Config, path ...string) {
-	svcs := GetAllServices(ctx, ctr, cfg, path...)
+func Run(ctx context.Context, ctr *composeCtr, path ...string) {
+	svcs := GetAllServices(ctx, ctr, path...)
 
 	needRestart := CheckUpdate(ctx, ctr, svcs)
 
 	for s := range needRestart {
-		err := RestartCompose(ctx, ctr, cfg, s)
+		slog.Info("start restart", "service", s)
+		err := ctr.Do(s, func(c *composer.Composer) error {
+			ctx, cancel := context.WithTimeout(ctx, time.Minute*2)
+			defer cancel()
+
+			if err := c.Down(ctx, composer.DownOptions{}); err != nil {
+				return err
+			}
+			return c.Up(ctx, composer.UpOptions{
+				Detach: true,
+			}, nil)
+		})
 		if err != nil {
 			slog.Warn("restart compose error", "service", s, "err", err)
+		} else {
+			slog.Info("restart compose success", "service", s)
 		}
 	}
 
-	err := PruneImage(ctx, ctr)
+	err := PruneImage(ctx, ctr.ctr)
 	if err != nil {
 		slog.Warn("prune image error", "err", err)
 	}
@@ -82,19 +98,19 @@ func GetLatestImagetag(ctx context.Context, ctr *client.Client, path string) (cl
 	return img, nil
 }
 
-func CheckUpdate(ctx context.Context, ctr *client.Client, svs map[string][]*Image) map[string]struct{} {
+func CheckUpdate(ctx context.Context, ctr *composeCtr, svs map[string][]*Image) map[string]struct{} {
 	needRestart := make(map[string]struct{})
 
 	for img, v := range svs {
-		latestImg, err := GetLatestImagetag(ctx, ctr, img)
+		latestImg, err := GetLatestImagetag(ctx, ctr.ctr, img)
 		if err != nil {
 			slog.Warn("get latest image error", "img", img, "err", err)
 			continue
 		}
 
-		slog.Info("latest image", "img", img, "digest", latestImg.Target().Digest)
-
 		digest := latestImg.Target().Digest
+
+		slog.Info("latest image", "img", img, "digest", digest)
 
 		for _, i := range v {
 			if digest != i.Img.Target().Digest {
@@ -110,66 +126,72 @@ func CheckUpdate(ctx context.Context, ctr *client.Client, svs map[string][]*Imag
 
 var exe, _ = os.Executable()
 
-func GetAllServices(ctx context.Context, ctr *client.Client, cfg *config.Config, path ...string) map[string][]*Image {
+func GetAllServices(ctx context.Context, ctr *composeCtr, path ...string) map[string][]*Image {
 	ret := make(map[string][]*Image)
 
 	for _, path := range path {
-		_ = composer.Unlock()
+		err := ctr.Do(path, func(compose *composer.Composer) error {
+			svc, err := compose.ServiceNames()
+			if err != nil {
+				return fmt.Errorf("compose serviceNames error: %w", err)
+			}
 
-		compose, err := compose.New(ctr,
-			types.GlobalCommandOptions(*cfg),
-			composer.Options{
-				ProjectDirectory: path,
-				NerdctlCmd:       exe,
-			},
-			os.Stdout,
-			os.Stderr,
-		)
+			slog.Info("compose services", "path", path, "services", svc)
+
+			c, err := compose.Containers(ctx, svc...)
+			if err != nil {
+				return fmt.Errorf("compose containers error: %w", err)
+			}
+
+			for _, s := range c {
+				img, err := s.Image(ctx)
+				if err != nil {
+					slog.Warn("compose image error", "path", path, "err", err)
+					continue
+				}
+
+				name := img.Name()
+
+				slog.Info("compose image", "path", path, "name", name)
+
+				ret[name] = append(ret[name], &Image{
+					Img:         img,
+					ServicePath: path,
+				})
+			}
+
+			return nil
+		})
 		if err != nil {
 			slog.Warn("compose error", "path", path, "err", err)
 			continue
-		}
-
-		svc, err := compose.ServiceNames()
-		if err != nil {
-			slog.Warn("compose serviceNames error", "path", path, "err", err)
-			continue
-		}
-
-		slog.Info("compose services", "path", path, "services", svc)
-
-		c, err := compose.Containers(ctx, svc...)
-		if err != nil {
-			slog.Warn("compose containers error", "path", path, "err", err)
-			continue
-		}
-
-		for _, s := range c {
-			img, err := s.Image(ctx)
-			if err != nil {
-				slog.Warn("compose image error", "path", path, "err", err)
-				continue
-			}
-
-			name := img.Name()
-
-			slog.Info("compose image", "path", path, "name", name)
-
-			ret[name] = append(ret[name], &Image{
-				Img:         img,
-				ServicePath: path,
-			})
 		}
 	}
 
 	return ret
 }
 
-func RestartCompose(ctx context.Context, ctr *client.Client, cfg *config.Config, path string) error {
-	defer composer.Unlock()
+type composeCtr struct {
+	ctr *client.Client
+	cfg config.Config
+}
 
-	compose, err := compose.New(ctr,
-		types.GlobalCommandOptions(*cfg),
+func NewComposeCtr(ctr *client.Client, cfg config.Config) *composeCtr {
+	return &composeCtr{
+		ctr: ctr,
+		cfg: cfg,
+	}
+}
+
+func (c *composeCtr) Do(path string, f func(*composer.Composer) error) error {
+	defer func() {
+		if err := composer.Unlock(); err != nil {
+			slog.Warn("unlock error", "err", err)
+		}
+	}()
+
+	compose, err := compose.New(c.ctr,
+		types.GlobalCommandOptions(c.cfg),
 		composer.Options{
 			ProjectDirectory: path,
 			NerdctlCmd:       exe,
@@ -181,11 +203,10 @@ func RestartCompose(ctx context.Context, ctr *client.Client, cfg *config.Config,
 		return err
 	}
 
-	return compose.Restart(ctx, composer.RestartOptions{}, nil)
+	return f(compose)
 }
 
 func PruneImage(ctx context.Context, ctr *client.Client) error {
-
 	var (
 		imageStore     = ctr.ImageService()
 		containerStore = ctr.ContainerService()

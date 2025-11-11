@@ -1,6 +1,8 @@
 package main
 
-import "testing"
+import (
+	"testing"
+)
 
 func TestSplitePath(t *testing.T) {
 	t.Log(expandPaths([]string{"a/b|e|d|f/c"}))
